@@ -50,13 +50,117 @@ enum MarkWidth: Int, CaseIterable {
     }
 }
 
-/// An ellipse drawn on a photo. It is kept in the photo's own pixels, upright and with y up, so it
+/// What a mark draws: a shape spanned by a box, or one that runs from `start` to `end`.
+enum MarkShape: String, CaseIterable {
+    case ellipse, roundedRect, arrow, lineArrow, line
+
+    var name: String {
+        switch self {
+        case .ellipse: return "Ellipse"
+        case .roundedRect: return "Rounded Rectangle"
+        case .arrow: return "Arrow"
+        case .lineArrow: return "Line Arrow"
+        case .line: return "Line"
+        }
+    }
+
+    /// Runs from `start` to `end`, and turns to point wherever `end` is dragged.
+    var isLinear: Bool { self == .arrow || self == .lineArrow || self == .line }
+}
+
+/// A shape drawn on a photo. It is kept in the photo's own pixels, upright and with y up, so it
 /// stays on its spot as the photo is zoomed or turned.
 struct Mark: Equatable {
-    var rect: CGRect
+    var shape: MarkShape = .ellipse
+    /// Where the drag started and ended. A box shape spans the two; a linear one runs from the
+    /// first to the second, which an arrow points at.
+    var start: CGPoint
+    var end: CGPoint
     var color: MarkColor
     /// In the photo's pixels.
     var lineWidth: CGFloat
+    /// The photo's pixels per screen pixel at the zoom the mark was drawn at. Arrowheads and
+    /// corners are sized in screen pixels with it, so they look the same at any zoom.
+    var unit: CGFloat = 1
+
+    /// The box a box shape spans; setting it keeps the shape.
+    var rect: CGRect {
+        get { CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y)) }
+        set {
+            start = CGPoint(x: newValue.minX, y: newValue.minY)
+            end = CGPoint(x: newValue.maxX, y: newValue.maxY)
+        }
+    }
+
+    var length: CGFloat { hypot(end.x - start.x, end.y - start.y) }
+
+    /// The line arrow's head is filled.
+    var fillsHead: Bool { shape == .lineArrow }
+
+    /// The outline to stroke, in the photo's pixels scaled by `scale`.
+    func path(scale: CGFloat = 1) -> CGPath {
+        let path = CGMutablePath()
+        let s = CGPoint(x: start.x * scale, y: start.y * scale), e = CGPoint(x: end.x * scale, y: end.y * scale)
+        let u = unit * scale
+        switch shape {
+        case .ellipse:
+            path.addEllipse(in: rect.applying(CGAffineTransform(scaleX: scale, y: scale)))
+        case .roundedRect:
+            let r = rect.applying(CGAffineTransform(scaleX: scale, y: scale))
+            let radius = min(min(r.width, r.height) / 2, 16 * u)
+            path.addRoundedRect(in: r, cornerWidth: radius, cornerHeight: radius)
+        case .line:
+            path.move(to: s)
+            path.addLine(to: e)
+        case .lineArrow:
+            let len = hypot(e.x - s.x, e.y - s.y)
+            guard len > 0 else { break }
+            let w = lineWidth / unit
+            let head = min(len * 0.5, (10 + 4 * w) * u)
+            let (along, across) = Self.axes(s, e)
+            let base = CGPoint(x: e.x - along.x * head, y: e.y - along.y * head)
+            path.move(to: s)
+            path.addLine(to: base)
+            path.move(to: e)
+            path.addLine(to: CGPoint(x: base.x + across.x * head / 2, y: base.y + across.y * head / 2))
+            path.addLine(to: CGPoint(x: base.x - across.x * head / 2, y: base.y - across.y * head / 2))
+            path.closeSubpath()
+        case .arrow:
+            let len = hypot(e.x - s.x, e.y - s.y)
+            guard len > 0 else { break }
+            // A block arrow, as thick as it is long up to a limit, with a head about a third of it.
+            let headHalf = min(len * 0.17, 40 * u)
+            let headLength = min(len * 0.45, headHalf * 1.8)
+            let shaftHalf = headHalf * 0.42
+            let (along, across) = Self.axes(s, e)
+            func at(_ a: CGFloat, _ b: CGFloat) -> CGPoint {
+                CGPoint(x: s.x + along.x * a + across.x * b, y: s.y + along.y * a + across.y * b)
+            }
+            let neck = len - headLength
+            path.addLines(between: [at(0, shaftHalf), at(neck, shaftHalf), at(neck, headHalf), e,
+                                    at(neck, -headHalf), at(neck, -shaftHalf), at(0, -shaftHalf)])
+            path.closeSubpath()
+        }
+        return path
+    }
+
+    /// The unit vector from `s` to `e` and the one a quarter turn from it.
+    private static func axes(_ s: CGPoint, _ e: CGPoint) -> (CGPoint, CGPoint) {
+        let len = max(hypot(e.x - s.x, e.y - s.y), .ulpOfOne)
+        let along = CGPoint(x: (e.x - s.x) / len, y: (e.y - s.y) / len)
+        return (along, CGPoint(x: -along.y, y: along.x))
+    }
+
+    /// Draws the mark in `ctx`, which is in the photo's pixels.
+    func draw(in ctx: CGContext) {
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setFillColor(color.cgColor)
+        ctx.setLineWidth(lineWidth)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.addPath(path())
+        ctx.drawPath(using: fillsHead ? .fillStroke : .stroke)
+    }
 }
 
 /// Saves a copy of a photo with its marks drawn in, next to it: "IMG_1234.JPG" becomes
@@ -132,11 +236,7 @@ enum MarkupWriter {
         ctx.concatenate(turn)
         ctx.translateBy(x: -upright.width / 2, y: -upright.height / 2)
         ctx.scaleBy(x: upright.width / markedSize.width, y: upright.height / markedSize.height)
-        for mark in marks {
-            ctx.setStrokeColor(mark.color.cgColor)
-            ctx.setLineWidth(mark.lineWidth)
-            ctx.strokeEllipse(in: mark.rect)
-        }
+        for mark in marks { mark.draw(in: ctx) }
         guard let marked = ctx.makeImage() else { throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: destination(for: url)]) }
 
         // The copy keeps the photo's metadata, but its pixels are now upright.

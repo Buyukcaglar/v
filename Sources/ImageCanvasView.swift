@@ -1,7 +1,7 @@
 import AppKit
 import QuartzCore
 
-/// Shows one image with zoom, pan and quarter-turn rotation, and ellipses drawn on it.
+/// Shows one image with zoom, pan and quarter-turn rotation, and the shapes drawn on it.
 /// Zoom is in image pixels per device pixel, so 1.0 is "actual size".
 final class ImageCanvasView: NSView {
     /// Picasa's easing, smoothstep 3t² − 2t³. With x control points at 1/3 and 2/3 the
@@ -20,21 +20,28 @@ final class ImageCanvasView: NSView {
     var onClick: ((_ insideImage: Bool) -> Void)?
     var onSwipe: ((_ direction: Int) -> Void)?
     var onViewChange: (() -> Void)?
-    /// An ellipse has been drawn.
-    var onMark: ((Mark) -> Void)?
+    /// The marks have been changed: one was drawn, moved, resized or deleted.
+    var onMarksChange: (([Mark]) -> Void)?
 
     /// Space kept free for the surrounding chrome when fitting the image.
     var reservedInsets = NSEdgeInsets() { didSet { relayout(animated: true) } }
 
-    /// The ellipses on the photo.
-    var marks: [Mark] = [] { didSet { updateMarkLayers() } }
-    /// Dragging draws an ellipse instead of panning, unless Space is held.
+    /// The shapes on the photo.
+    var marks: [Mark] = [] {
+        didSet {
+            if let i = selection, i >= marks.count { selection = nil }
+            updateMarkLayers()
+        }
+    }
+    /// Dragging draws a shape, or moves or resizes one, instead of panning, unless Space is held.
     var isMarking = false {
         didSet {
             cancelMark()
+            selection = nil
             window?.invalidateCursorRects(for: self)
         }
     }
+    var markShape = MarkShape.ellipse
     var markColor = MarkColor.palette[0]
     /// In screen pixels.
     var markWidth: CGFloat = 3
@@ -44,11 +51,36 @@ final class ImageCanvasView: NSView {
     private let marksLayer = CALayer()
     private var markLayers: [CAShapeLayer] = []
     private let draftLayer = CAShapeLayer()
-    /// The ellipse being drawn: the drag started at `dragStart` on the photo and is at
-    /// `dragPoint` in the view.
+    /// The squares on the selected mark that resize it.
+    private let handlesLayer = CAShapeLayer()
+    /// Side of a handle, in points.
+    private static let handleSize: CGFloat = 8
+
+    /// A handle of a mark: either end of a linear one, or a corner or side of a box, given by
+    /// which way it lies from the middle.
+    private enum Handle: Equatable {
+        case start, end
+        case box(x: Int, y: Int)
+    }
+
+    /// What the drag under way does: draws a new mark from a point on the photo, moves mark `i`
+    /// from where it was grabbed, or resizes it by a handle.
+    private enum Edit {
+        case draw(from: CGPoint)
+        case move(Int, from: CGPoint)
+        case resize(Int, Handle)
+    }
+
+    private var edit: Edit?
+    /// The mark being drawn, or the one being moved or resized as it is now.
     private var draft: Mark?
-    private var dragStart: CGPoint?
+    /// Where the drag is in the view.
     private var dragPoint: CGPoint?
+    /// The mark that can be moved, resized or deleted; it shows its handles.
+    private var selection: Int? {
+        didSet { if selection != oldValue { redrawMarks() } }
+    }
+    private var hoverArea: NSTrackingArea?
     /// Upright size of the full photo, in pixels.
     private(set) var pixelSize: CGSize = .zero
     /// EXIF orientation of the pixels on the layer; the layer transform turns them upright.
@@ -67,7 +99,7 @@ final class ImageCanvasView: NSView {
     private var spaceHeld = false {
         didSet {
             // A drag under way keeps its cursor until it ends.
-            if spaceHeld != oldValue, dragStart == nil, !grabbing { window?.invalidateCursorRects(for: self) }
+            if spaceHeld != oldValue, edit == nil, !grabbing { window?.invalidateCursorRects(for: self) }
         }
     }
     /// The drag under way pans the photo though the pen is on.
@@ -96,7 +128,14 @@ final class ImageCanvasView: NSView {
         layer?.addSublayer(imageLayer)
         marksLayer.masksToBounds = true
         draftLayer.fillColor = nil
+        draftLayer.lineCap = .round
+        draftLayer.lineJoin = .round
         marksLayer.addSublayer(draftLayer)
+        handlesLayer.fillColor = .white
+        handlesLayer.strokeColor = CGColor(gray: 0, alpha: 0.7)
+        handlesLayer.lineWidth = 1
+        handlesLayer.isHidden = true
+        marksLayer.addSublayer(handlesLayer)
         layer?.addSublayer(marksLayer)
     }
 
@@ -110,6 +149,7 @@ final class ImageCanvasView: NSView {
     /// Shows `image` fitted, or at `view`, the zoom and pan it had before.
     func setImage(_ image: DecodedImage?, pixelSize size: CGSize, rotation: Int, view: ViewState? = nil) {
         cancelMark()
+        selection = nil
         pixelSize = size.width > 0 ? size : image?.uprightSize ?? .zero
         contentsOrientation = image?.orientation ?? 1
         turns = rotation
@@ -334,7 +374,8 @@ final class ImageCanvasView: NSView {
         markLayers.forEach { $0.removeFromSuperlayer() }
         markLayers = marks.map { _ in
             let shape = CAShapeLayer()
-            shape.fillColor = nil
+            shape.lineCap = .round
+            shape.lineJoin = .round
             marksLayer.insertSublayer(shape, below: draftLayer)
             return shape
         }
@@ -342,80 +383,248 @@ final class ImageCanvasView: NSView {
         CATransaction.commit()
     }
 
-    /// Sizes the marks for the zoom, in the transaction of the photo's layout so they move with it.
-    private func layoutMarks() {
-        let ppp = zoom / backingScale
-        for (shape, mark) in zip(markLayers, marks) { place(mark, in: shape, ppp) }
-        if let draft { place(draft, in: draftLayer, ppp) }
-        draftLayer.isHidden = draft == nil
-    }
-
-    private func place(_ mark: Mark, in shape: CAShapeLayer, _ ppp: CGFloat) {
-        shape.frame = marksLayer.bounds
-        shape.path = CGPath(ellipseIn: mark.rect.applying(CGAffineTransform(scaleX: ppp, y: ppp)), transform: nil)
-        shape.lineWidth = mark.lineWidth * ppp
-        shape.strokeColor = mark.color.cgColor
-    }
-
-    /// Where `point` in the view falls on the photo, in its upright pixels.
-    private func photoPoint(_ point: CGPoint) -> CGPoint {
-        let p = marksLayer.convert(point, from: layer)
-        let ppp = zoom / backingScale
-        return CGPoint(x: p.x / ppp, y: p.y / ppp)
-    }
-
-    private func beginMark(at point: CGPoint) {
-        guard hasContents, pixelSize.width > 0 else { return }
-        dragStart = photoPoint(point)
-    }
-
-    /// The drag spans the ellipse's bounds; Shift makes it a circle and Option centres it on
-    /// where the drag started.
-    private func dragMark(to point: CGPoint, _ modifiers: NSEvent.ModifierFlags) {
-        guard let start = dragStart else { return }
-        dragPoint = point
-        let end = photoPoint(point)
-        var dx = end.x - start.x, dy = end.y - start.y
-        if modifiers.contains(.shift) {
-            let side = max(abs(dx), abs(dy))
-            dx = dx < 0 ? -side : side
-            dy = dy < 0 ? -side : side
-        }
-        let rect = modifiers.contains(.option)
-            ? CGRect(x: start.x - abs(dx), y: start.y - abs(dy), width: 2 * abs(dx), height: 2 * abs(dy))
-            : CGRect(x: min(start.x, start.x + dx), y: min(start.y, start.y + dy), width: abs(dx), height: abs(dy))
-        draft = Mark(rect: rect, color: markColor, lineWidth: markWidth / zoom)
+    private func redrawMarks() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layoutMarks()
         CATransaction.commit()
     }
 
-    /// Keeps an ellipse that is big enough to be meant and touches the photo.
-    private func endMark() {
-        defer { cancelMark() }
-        guard let mark = draft, max(mark.rect.width, mark.rect.height) * zoom >= 4,
-              mark.rect.intersects(CGRect(origin: .zero, size: pixelSize)) else { return }
-        onMark?(mark)
+    /// The mark being moved or resized.
+    private var editedIndex: Int? {
+        switch edit {
+        case .move(let i, _), .resize(let i, _): return i
+        default: return nil
+        }
     }
 
-    /// Drops the ellipse being drawn. Returns whether one was.
+    /// Points on the screen per pixel of the photo.
+    private var ppp: CGFloat { zoom / backingScale }
+
+    /// Sizes the marks for the zoom, in the transaction of the photo's layout so they move with it.
+    private func layoutMarks() {
+        let ppp = ppp, edited = editedIndex
+        for (i, (shape, mark)) in zip(markLayers, marks).enumerated() {
+            place(i == edited ? draft ?? mark : mark, in: shape, ppp)
+        }
+        if edited == nil, let draft { place(draft, in: draftLayer, ppp) }
+        draftLayer.isHidden = draft == nil || edited != nil
+        if let i = selection, i < marks.count {
+            let mark = i == edited ? draft ?? marks[i] : marks[i]
+            let path = CGMutablePath()
+            let side = Self.handleSize
+            for (_, p) in handles(of: mark) {
+                path.addRect(CGRect(x: p.x * ppp - side / 2, y: p.y * ppp - side / 2, width: side, height: side))
+            }
+            handlesLayer.frame = marksLayer.bounds
+            handlesLayer.path = path
+            handlesLayer.isHidden = false
+        } else {
+            handlesLayer.isHidden = true
+        }
+    }
+
+    private func place(_ mark: Mark, in shape: CAShapeLayer, _ ppp: CGFloat) {
+        shape.frame = marksLayer.bounds
+        shape.path = mark.path(scale: ppp)
+        shape.lineWidth = mark.lineWidth * ppp
+        shape.strokeColor = mark.color.cgColor
+        shape.fillColor = mark.fillsHead ? mark.color.cgColor : nil
+    }
+
+    /// Where `point` in the view falls on the photo, in its upright pixels.
+    private func photoPoint(_ point: CGPoint) -> CGPoint {
+        let p = marksLayer.convert(point, from: layer)
+        let ppp = ppp
+        return CGPoint(x: p.x / ppp, y: p.y / ppp)
+    }
+
+    /// The handles of `mark` and where they are on the photo.
+    private func handles(of mark: Mark) -> [(Handle, CGPoint)] {
+        if mark.shape.isLinear { return [(.start, mark.start), (.end, mark.end)] }
+        let r = mark.rect
+        var out: [(Handle, CGPoint)] = []
+        for y in -1...1 {
+            for x in -1...1 where x != 0 || y != 0 {
+                out.append((.box(x: x, y: y), CGPoint(x: r.midX + CGFloat(x) * r.width / 2, y: r.midY + CGFloat(y) * r.height / 2)))
+            }
+        }
+        return out
+    }
+
+    /// The handle of the selected mark at `p` on the photo.
+    private func handle(at p: CGPoint) -> Handle? {
+        guard let i = selection, i < marks.count else { return nil }
+        let reach = (Self.handleSize / 2 + 2) / ppp
+        return handles(of: marks[i]).first { abs($0.1.x - p.x) <= reach && abs($0.1.y - p.y) <= reach }?.0
+    }
+
+    /// The mark at `p` on the photo: its line, or anywhere on a block arrow. The selected one
+    /// comes first, then the one drawn last.
+    private func mark(at p: CGPoint) -> Int? {
+        let reach = 5 / ppp
+        var order = Array(marks.indices.reversed())
+        if let i = selection, let at = order.firstIndex(of: i) { order.insert(order.remove(at: at), at: 0) }
+        return order.first { i in
+            let mark = marks[i], path = mark.path()
+            if mark.shape == .arrow, path.contains(p) { return true }
+            return path.copy(strokingWithWidth: mark.lineWidth + 2 * reach, lineCap: .round, lineJoin: .round,
+                             miterLimit: 10).contains(p)
+        }
+    }
+
+    /// `p` turned about `center` to the nearest 45°.
+    private static func snapped(_ p: CGPoint, around center: CGPoint) -> CGPoint {
+        let dx = p.x - center.x, dy = p.y - center.y
+        let angle = (atan2(dy, dx) / (.pi / 4)).rounded() * (.pi / 4)
+        let length = hypot(dx, dy)
+        return CGPoint(x: center.x + cos(angle) * length, y: center.y + sin(angle) * length)
+    }
+
+    /// Grabs a handle of the selected mark, or a mark to move, or starts drawing a new one.
+    private func beginEdit(at point: CGPoint) {
+        guard hasContents, pixelSize.width > 0 else { return }
+        let p = photoPoint(point)
+        if let i = selection, let h = handle(at: p) {
+            edit = .resize(i, h)
+        } else if let i = mark(at: p) {
+            selection = i
+            edit = .move(i, from: p)
+        } else {
+            selection = nil
+            edit = .draw(from: p)
+        }
+    }
+
+    /// Drawing a box shape, the drag spans its box: Shift makes it a circle or a square, and
+    /// Option centres it on where the drag started. A linear shape runs along the drag, and
+    /// Shift turns it to the nearest 45°, also when one of its ends is dragged.
+    private func dragEdit(to point: CGPoint, _ modifiers: NSEvent.ModifierFlags) {
+        guard let edit else { return }
+        dragPoint = point
+        let p = photoPoint(point)
+        let shift = modifiers.contains(.shift)
+        switch edit {
+        case .draw(let start):
+            var mark = Mark(shape: markShape, start: start, end: p, color: markColor,
+                            lineWidth: markWidth / zoom, unit: 1 / zoom)
+            if markShape.isLinear {
+                if shift { mark.end = Self.snapped(p, around: start) }
+            } else {
+                var dx = p.x - start.x, dy = p.y - start.y
+                if shift {
+                    let side = max(abs(dx), abs(dy))
+                    dx = dx < 0 ? -side : side
+                    dy = dy < 0 ? -side : side
+                }
+                mark.rect = modifiers.contains(.option)
+                    ? CGRect(x: start.x - abs(dx), y: start.y - abs(dy), width: 2 * abs(dx), height: 2 * abs(dy))
+                    : CGRect(x: min(start.x, start.x + dx), y: min(start.y, start.y + dy), width: abs(dx), height: abs(dy))
+            }
+            draft = mark
+        case .move(let i, let from):
+            var mark = marks[i]
+            let dx = p.x - from.x, dy = p.y - from.y
+            mark.start = CGPoint(x: mark.start.x + dx, y: mark.start.y + dy)
+            mark.end = CGPoint(x: mark.end.x + dx, y: mark.end.y + dy)
+            draft = mark
+            NSCursor.closedHand.set()
+        case .resize(let i, let handle):
+            var mark = marks[i]
+            switch handle {
+            case .start: mark.start = shift ? Self.snapped(p, around: mark.end) : p
+            case .end: mark.end = shift ? Self.snapped(p, around: mark.start) : p
+            case .box(let x, let y):
+                // The opposite side stays put; dragging past it flips the box.
+                let r = mark.rect
+                var a = CGPoint(x: r.minX, y: r.minY), b = CGPoint(x: r.maxX, y: r.maxY)
+                if x < 0 { a.x = p.x } else if x > 0 { b.x = p.x }
+                if y < 0 { a.y = p.y } else if y > 0 { b.y = p.y }
+                mark.start = a
+                mark.end = b
+            }
+            draft = mark
+        }
+        redrawMarks()
+    }
+
+    /// Keeps a new mark that is big enough to be meant and touches the photo, and selects it;
+    /// or keeps the change to the mark moved or resized.
+    private func endEdit() {
+        defer { cancelMark() }
+        guard let edit, let mark = draft else { return }
+        switch edit {
+        case .draw:
+            let bounds = mark.path().boundingBoxOfPath
+            guard max(bounds.width, bounds.height) * zoom >= 4,
+                  bounds.insetBy(dx: -1, dy: -1).intersects(CGRect(origin: .zero, size: pixelSize)) else { return }
+            onMarksChange?(marks + [mark])
+            if marks.last == mark { selection = marks.count - 1 }
+        case .move(let i, _), .resize(let i, _):
+            guard i < marks.count, mark != marks[i] else { return }
+            var changed = marks
+            changed[i] = mark
+            onMarksChange?(changed)
+        }
+    }
+
+    /// Drops the mark being drawn, or the move or resize under way. Returns whether one was.
     @discardableResult
     func cancelMark() -> Bool {
-        let wasDrawing = dragStart != nil
-        dragStart = nil
+        let wasEditing = edit != nil
+        edit = nil
         dragPoint = nil
         draft = nil
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        draftLayer.isHidden = true
-        CATransaction.commit()
-        return wasDrawing
+        redrawMarks()
+        return wasEditing
+    }
+
+    /// Lets go of the selected mark. Returns whether one was.
+    @discardableResult
+    func deselect() -> Bool {
+        defer { selection = nil }
+        return selection != nil
+    }
+
+    /// Shows the open hand over a mark and a pointing hand over a handle.
+    private func updateHoverCursor(at point: CGPoint) {
+        guard isMarking, !spaceHeld, !grabbing, edit == nil, hasContents,
+              imageLayer.frame.intersection(availRect).contains(point) else { return }
+        let p = photoPoint(point)
+        if handle(at: p) != nil {
+            NSCursor.pointingHand.set()
+        } else if mark(at: p) != nil {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.crosshair.set()
+        }
     }
 
     // MARK: Events
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHoverCursor(at: convert(event.locationInWindow, from: nil))
+        super.mouseMoved(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
+        // Delete takes the selected mark off the photo.
+        if isMarking, edit == nil, let i = selection, [51, 117].contains(event.keyCode),
+           event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
+            var changed = marks
+            changed.remove(at: i)
+            selection = nil
+            onMarksChange?(changed)
+            return
+        }
         // With the pen on, Space is held to pan instead of turning to the next photo.
         if isMarking, event.keyCode == 49 {
             spaceHeld = true
@@ -433,7 +642,7 @@ final class ImageCanvasView: NSView {
     func letGoOfSpace() { spaceHeld = false }
 
     override func flagsChanged(with event: NSEvent) {
-        if let dragPoint { dragMark(to: dragPoint, event.modifierFlags) }
+        if let dragPoint { dragEdit(to: dragPoint, event.modifierFlags) }
         super.flagsChanged(with: event)
     }
 
@@ -441,12 +650,12 @@ final class ImageCanvasView: NSView {
         window?.makeFirstResponder(self)
         didDrag = false
         grabbing = isMarking && spaceHeld
-        if isMarking && !grabbing { beginMark(at: convert(event.locationInWindow, from: nil)) }
+        if isMarking && !grabbing { beginEdit(at: convert(event.locationInWindow, from: nil)) }
     }
 
     override func mouseDragged(with event: NSEvent) {
         if isMarking && !grabbing {
-            dragMark(to: convert(event.locationInWindow, from: nil), event.modifierFlags)
+            dragEdit(to: convert(event.locationInWindow, from: nil), event.modifierFlags)
             return
         }
         guard canPan else { return }
@@ -460,7 +669,7 @@ final class ImageCanvasView: NSView {
     override func mouseUp(with event: NSEvent) {
         if isMarking {
             // While drawing, clicks neither zoom nor close the viewer.
-            if grabbing { grabbing = false } else { endMark() }
+            if grabbing { grabbing = false } else { endEdit() }
             // Space may have been pressed or let go of during the drag.
             window?.invalidateCursorRects(for: self)
             return

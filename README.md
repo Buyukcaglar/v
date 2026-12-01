@@ -16,8 +16,9 @@ decode: JPEG, HEIC, PNG, TIFF, GIF (animated), WebP, AVIF, camera RAW and more.
 - Zoom around the pointer with the mouse wheel or a trackpad pinch, and pan by dragging. 1:1 shows
   the photo at its actual size, and Return fits it again. Each photo keeps its zoom and pan until
   V quits.
-- Circle what matters with the pen, in 16 colours and three line widths, and save a copy with the
-  marks drawn in next to the photo.
+- Mark up photos with ellipses, rounded rectangles, arrows, line arrows and lines, in 16 colours
+  and three line widths. Move and resize them afterwards, and save a copy with the marks drawn in
+  next to the photo.
 - Slideshow, rotate, copy, show in Finder and move to Trash.
 - Can make itself the default viewer for every image type in one step.
 
@@ -65,21 +66,31 @@ restarts `lsd`.
 | P | Pen on / off |
 | Hold Space (pen on) | Pan instead of drawing |
 | ⌘S, ⌃S | Save a copy with the marks |
-| ⌘Z / ⇧⌘Z | Undo / redo a mark |
+| ⌘Z / ⇧⌘Z | Undo / redo a change to the marks |
+| Delete (pen on) | Delete the selected mark |
 | ⇧⌘F | Start slideshow |
 | ⌘F, ⌃F | Hide / show the filmstrip |
 | ⌘C | Copy |
 | ⇧⌘R | Show in Finder |
 | ⌘⌫ | Move to Trash |
-| Esc, ⌘W | Put the pen away, stop slideshow / close |
+| Esc, ⌘W | Deselect the mark, put the pen away, stop slideshow / close |
 
 Clicking the dimmed background also closes the viewer. Right-clicking the photo offers Copy Image and
 Show in Finder.
 
 ## Marking up photos
 
-With the pen on, the colours and line widths take the filmstrip's place. Drag across the photo to
-draw an ellipse; hold ⇧ for a circle or ⌥ to draw from the centre. To mark another part of a
+With the pen on, the shapes, colours and line widths take the filmstrip's place. Pick a shape and
+drag across the photo to draw it:
+
+- **Ellipse** and **rounded rectangle** span the drag; hold ⇧ for a circle or square, or ⌥ to draw
+  from the centre.
+- **Arrow** (a block arrow), **line arrow** and **line** run from where the drag starts to where it
+  ends, so an arrow points whichever way you drag; hold ⇧ to keep them to 45° steps.
+
+Click a mark to select it. Drag it to move it, or drag one of its handles to resize it: the corners
+and sides of a box, or either end of an arrow or line, which also turns it to point elsewhere (⇧
+again keeps 45° steps). Delete removes the selected mark, and Esc lets go of it. To mark another part of a
 zoomed-in photo, hold Space and drag to pan; Space doesn't turn to the next photo while the pen is
 on. Lines are 1, 3 or 5 pixels on screen at the zoom you draw at, so at 1:1 they are that many
 pixels of the photo. The marks stay on the photo, turned and zoomed with it, until the viewer

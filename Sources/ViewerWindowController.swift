@@ -81,13 +81,15 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private var slideshowActivity: NSObjectProtocol?
     private var isSlideshow: Bool { slideshowTimer != nil }
 
-    /// The ellipses drawn on one photo.
+    /// The shapes drawn on one photo.
     private struct Markup {
         /// The photo's upright size in pixels, which the marks are drawn on.
         var size: CGSize
         var marks: [Mark] = []
-        /// Marks taken back with Undo, the most recent last, for Redo.
-        var undone: [Mark] = []
+        /// The marks as they were before each change, the most recent last, for Undo.
+        var undoable: [[Mark]] = []
+        /// The marks as they were before each Undo, the most recent last, for Redo.
+        var redoable: [[Mark]] = []
         /// The marks as they were last saved.
         var saved: [Mark] = []
         var isUnsaved: Bool { !marks.isEmpty && marks != saved }
@@ -176,7 +178,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSMenu
             self.updateZoomLabel()
             self.updateTiers()
         }
-        canvas.onMark = { [weak self] in self?.addMark($0) }
+        canvas.onMarksChange = { [weak self] in self?.changeMarks($0) }
         let imageMenu = NSMenu()
         imageMenu.addItem(withTitle: "Copy Image", action: #selector(copy(_:)), keyEquivalent: "").target = self
         imageMenu.addItem(withTitle: "Show in Finder", action: #selector(revealInFinder(_:)), keyEquivalent: "").target = self
@@ -237,7 +239,7 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSMenu
         zoomLabel.alignment = .right
         zoomLabel.widthAnchor.constraint(equalToConstant: 48).isActive = true
 
-        penButton = toolButton("pencil.tip.crop.circle", "Draw Circles (P)", #selector(toggleMarking(_:)))
+        penButton = toolButton("pencil.tip.crop.circle", "Mark Up (P)", #selector(toggleMarking(_:)))
         penButton.wantsLayer = true
         penButton.layer?.cornerRadius = 6
         undoButton = toolButton("arrow.uturn.backward", "Undo (⌘Z)", #selector(undoMark(_:)))
@@ -782,8 +784,9 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSMenu
             return true
         }
         switch event.keyCode {
-        case 53:  // Esc: drops the ellipse being drawn, then puts the pen away, then closes
-            if canvas.cancelMark() {
+        case 53:  // Esc: drops the shape being drawn, then lets go of the selected one, then puts
+                  // the pen away, then closes
+            if canvas.cancelMark() || canvas.deselect() {
             } else if isMarking {
                 setMarking(false)
             } else if isSlideshow {
@@ -867,35 +870,47 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     private func penChanged() {
+        canvas.markShape = markupBar.shape
         canvas.markColor = markupBar.color
         canvas.markWidth = CGFloat(markupBar.width.rawValue)
     }
 
-    /// The ellipse goes on the photo it was drawn on.
-    private func addMark(_ mark: Mark) {
+    /// The change goes on the photo it was made on, and can be undone.
+    private func changeMarks(_ marks: [Mark]) {
         guard let url = canvasURL else { return }
-        markups[url, default: Markup(size: canvas.pixelSize)].marks.append(mark)
-        markups[url]?.undone.removeAll()
+        var markup = markups[url] ?? Markup(size: canvas.pixelSize)
+        markup.undoable.append(markup.marks)
+        markup.redoable.removeAll()
+        markup.marks = marks
+        markups[url] = markup
         showMarks()
     }
 
     /// Shows the marks of the photo on the canvas.
     private func showMarks() {
-        let marks = canvasURL.flatMap { markups[$0]?.marks } ?? []
-        canvas.marks = marks
-        undoButton.isEnabled = !marks.isEmpty
-        saveButton.isEnabled = !marks.isEmpty
+        let markup = canvasURL.flatMap { markups[$0] }
+        canvas.marks = markup?.marks ?? []
+        undoButton.isEnabled = markup?.undoable.isEmpty == false
+        saveButton.isEnabled = markup?.marks.isEmpty == false
     }
 
     @objc func undoMark(_ sender: Any?) {
-        guard let url = currentURL, let mark = markups[url]?.marks.popLast() else { return }
-        markups[url]?.undone.append(mark)
+        guard let url = currentURL, var markup = markups[url], let marks = markup.undoable.popLast() else { return }
+        markup.redoable.append(markup.marks)
+        markup.marks = marks
+        markups[url] = markup
+        canvas.cancelMark()
+        canvas.deselect()
         showMarks()
     }
 
     @objc func redoMark(_ sender: Any?) {
-        guard let url = currentURL, let mark = markups[url]?.undone.popLast() else { return }
-        markups[url]?.marks.append(mark)
+        guard let url = currentURL, var markup = markups[url], let marks = markup.redoable.popLast() else { return }
+        markup.undoable.append(markup.marks)
+        markup.marks = marks
+        markups[url] = markup
+        canvas.cancelMark()
+        canvas.deselect()
         showMarks()
     }
 
@@ -1144,10 +1159,12 @@ final class ViewerWindowController: NSWindowController, NSWindowDelegate, NSMenu
         case #selector(toggleMarking(_:)):
             item.state = isMarking ? .on : .off
             return currentURL != nil
-        case #selector(saveMarkup(_:)), #selector(undoMark(_:)):
+        case #selector(saveMarkup(_:)):
             return currentURL.flatMap { markups[$0] }?.marks.isEmpty == false
+        case #selector(undoMark(_:)):
+            return currentURL.flatMap { markups[$0] }?.undoable.isEmpty == false
         case #selector(redoMark(_:)):
-            return currentURL.flatMap { markups[$0] }?.undone.isEmpty == false
+            return currentURL.flatMap { markups[$0] }?.redoable.isEmpty == false
         default:
             return currentURL != nil || item.action == #selector(closeViewer(_:))
         }

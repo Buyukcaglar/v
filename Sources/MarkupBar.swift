@@ -1,22 +1,31 @@
 import AppKit
 
-/// The pen's colours and line widths, followed by `tools` (Undo and Save). It takes the
-/// filmstrip's place while drawing, and remembers the pen picked last.
+/// The shapes, the pen's colours and line widths, followed by `tools` (Undo and Save). It takes
+/// the filmstrip's place while drawing, and remembers the shape and pen picked last.
 final class MarkupBar: NSView {
     private(set) var color: MarkColor
     private(set) var width: MarkWidth
-    /// The user picked a colour or a width.
+    private(set) var shape: MarkShape
+    /// The user picked a shape, a colour or a width.
     var onChange: (() -> Void)?
 
     private var swatches: [Pick] = []
     private var widths: [Pick] = []
-    private static let colorKey = "MarkColor", widthKey = "MarkWidth"
+    private var shapes: [Pick] = []
+    private static let colorKey = "MarkColor", widthKey = "MarkWidth", shapeKey = "MarkShape"
 
     init(tools: [NSView]) {
         let defaults = UserDefaults.standard
         color = MarkColor.palette.first { $0.name == defaults.string(forKey: Self.colorKey) } ?? MarkColor.palette[0]
         width = MarkWidth(rawValue: defaults.integer(forKey: Self.widthKey)) ?? .medium
+        shape = defaults.string(forKey: Self.shapeKey).flatMap(MarkShape.init(rawValue:)) ?? .ellipse
         super.init(frame: .zero)
+        shapes = MarkShape.allCases.map { s in
+            Pick(size: NSSize(width: 32, height: 32), tip: s.name, action: { [unowned self] in
+                self.shape = s
+                self.picked()
+            }, draw: { pick, rect in Self.drawShape(s, in: rect, selected: pick.isSelected) })
+        }
         swatches = MarkColor.palette.map { c in
             Pick(size: NSSize(width: 26, height: 32), tip: c.name, action: { [unowned self] in
                 self.color = c
@@ -31,7 +40,7 @@ final class MarkupBar: NSView {
                 Self.drawWidth(w, in: rect, selected: pick.isSelected, scale: pick.window?.backingScaleFactor ?? 2)
             })
         }
-        let stack = NSStackView(views: swatches + [Self.gap()] + widths + [Self.gap()] + tools)
+        let stack = NSStackView(views: shapes + [Self.gap()] + swatches + [Self.gap()] + widths + [Self.gap()] + tools)
         stack.spacing = 2
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
@@ -49,6 +58,7 @@ final class MarkupBar: NSView {
     private func picked() {
         UserDefaults.standard.set(color.name, forKey: Self.colorKey)
         UserDefaults.standard.set(width.rawValue, forKey: Self.widthKey)
+        UserDefaults.standard.set(shape.rawValue, forKey: Self.shapeKey)
         update()
         onChange?()
     }
@@ -56,6 +66,7 @@ final class MarkupBar: NSView {
     private func update() {
         for (pick, c) in zip(swatches, MarkColor.palette) { pick.isSelected = c == color }
         for (pick, w) in zip(widths, MarkWidth.allCases) { pick.isSelected = w == width }
+        for (pick, s) in zip(shapes, MarkShape.allCases) { pick.isSelected = s == shape }
     }
 
     private static func gap() -> NSView {
@@ -81,6 +92,21 @@ final class MarkupBar: NSView {
         dot.lineWidth = 1
         NSColor(white: 1, alpha: 0.45).setStroke()
         dot.stroke()
+    }
+
+    /// A small drawing of the shape, shaded when it is the one in use.
+    private static func drawShape(_ shape: MarkShape, in rect: NSRect, selected: Bool) {
+        if selected {
+            NSColor(white: 1, alpha: 0.22).setFill()
+            NSBezierPath(roundedRect: rect.insetBy(dx: 2, dy: 4), xRadius: 5, yRadius: 5).fill()
+        }
+        let box = NSRect(x: rect.midX - 9, y: rect.midY - 7, width: 18, height: 14)
+        // Linear shapes point up and to the right, as they turn to point anywhere.
+        let mark = Mark(shape: shape, start: shape.isLinear ? NSPoint(x: box.minX, y: box.minY - 1) : box.origin,
+                        end: shape.isLinear ? NSPoint(x: box.maxX, y: box.maxY + 1) : NSPoint(x: box.maxX, y: box.maxY),
+                        color: MarkColor("White", 0xFFFFFF), lineWidth: 1.5, unit: 0.2)
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        mark.draw(in: ctx)
     }
 
     /// A line as thick as the pen draws it on screen, on whole pixels.

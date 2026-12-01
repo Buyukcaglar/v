@@ -113,7 +113,7 @@ enum MainMenu {
             item("Rotate Left", #selector(ViewerWindowController.rotateLeft(_:)), "l"),
             item("Rotate Right", #selector(ViewerWindowController.rotateRight(_:)), "r"),
             .separator(),
-            item("Draw Circles", #selector(ViewerWindowController.toggleMarking(_:))),
+            item("Mark Up", #selector(ViewerWindowController.toggleMarking(_:))),
         ]))
         main.addItem(submenu("Go", [
             item("Next Photo", #selector(ViewerWindowController.nextImage(_:)), "]"),
